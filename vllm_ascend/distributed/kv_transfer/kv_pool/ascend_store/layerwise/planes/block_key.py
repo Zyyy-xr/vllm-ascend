@@ -139,6 +139,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             key_slots.append((request.save_last_block_key, None, request.partial_block_index))
 
         requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
+        # Request-scoped partial blocks must stay on the rank that owns the
+        # request; only replicated full blocks are deduplicated across DP.
+        partial_key = request.save_last_block_key
+        requested_keys = [
+            key for key in requested_keys if key == partial_key or worker._is_layerwise_key_owner(key)
+        ]
         if not requested_keys:
             return
         with worker._put_started_keys_lock:
@@ -327,6 +333,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     continue
                 key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
                 names = [name for name, _ in key_indices]
+                # Replicated groups derive identical keys on every DP rank.
+                # Sharded Mamba/align-state groups keep their per-rank save.
+                if group not in worker.sharded_mamba_group_ids and not worker.group_uses_align_state[group]:
+                    names = [name for name in names if worker._is_layerwise_key_owner(name)]
                 with worker._put_started_keys_lock:
                     started = set(names) & worker._put_started_keys
                 new = [name for name in names if name not in started]

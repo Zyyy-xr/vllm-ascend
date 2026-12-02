@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import zlib
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
@@ -120,6 +121,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
+        # Block keys carry no DP component; one DP rank saves each replicated
+        # block so ranks never open a put session over the same object.
+        self.dedup_put_keys_across_dp = bool(extra_config.get("dedup_put_keys_across_dp", True))
         self._step_load_keys: set[str] = set()
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
@@ -726,6 +730,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return False
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
+
+    def _is_layerwise_key_owner(self, key: str) -> bool:
+        """Exactly one DP rank saves a replicated block key.
+
+        Block keys carry no DP component, so every rank processing the same
+        prefix derives the same key. Mooncake rejects a put session on a
+        committed object (-705) and the aborted session can leave it unreadable.
+        Give each key a deterministic DP owner so only that rank opens the
+        session; the others load it once published.
+        """
+        if not self.dedup_put_keys_across_dp or self.dp_size <= 1:
+            return True
+        return zlib.crc32(key.encode("utf-8")) % self.dp_size == self.dp_rank
 
     def _groups_for_layerwise_transfer(self, local_layer: int) -> list[tuple[int, int]]:
         if self.use_block_key_layerwise:
