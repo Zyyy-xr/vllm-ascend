@@ -586,7 +586,10 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._active_put_keys: set[str] | None = None
-        self._group_put_keys: dict[int, set[str] | None] = {}
+        # A worker can have several request batches in flight. Key the
+        # per-layer state by (group, batch) so a new batch's layer 0
+        # cannot overwrite the keys an older batch still has to commit.
+        self._group_put_keys: dict[tuple[int, tuple[str, ...]], set[str] | None] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -706,11 +709,12 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 req_meta.layer_id = layer_id
-                self._active_put_keys = self._group_put_keys.get(task.group_id)
+                batch_key = (task.group_id, tuple(shared.req_ids))
+                self._active_put_keys = self._group_put_keys.get(batch_key)
                 try:
                     self._handle_range_request(req_meta, task.final_group_layer or layer_id == self.final_layer_id)
                 finally:
-                    self._group_put_keys[task.group_id] = self._active_put_keys
+                    self._group_put_keys[batch_key] = self._active_put_keys
                 for req_id in req_meta.req_ids:
                     self.dec_stored_request(req_id)
                     if self.try_finish_and_delete_stored_request(req_id):
@@ -885,7 +889,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._active_load_indices: set[int] | None = None
-        self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
+        # Same batch scoping as the save side: concurrent request batches
+        # must not share the per-layer active-index set.
+        self._group_load_indices: dict[tuple[int, tuple[str, ...]], set[int] | None] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -1016,14 +1022,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 req_meta.layer_id = layer_id
-                # Resident and shared layers can select different requests within one group.
-                previous = self._group_load_indices.get(task.group_id)
-                self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
+                batch_key = (task.group_id, tuple(shared.req_ids))
+                self._active_load_indices = self._group_load_indices.get(batch_key)
                 self._handle_range_request(req_meta, shared)
                 if task.final_group_layer:
-                    self._group_load_indices.pop(task.group_id, None)
+                    self._group_load_indices.pop(batch_key, None)
                 else:
-                    self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
+                    self._group_load_indices[batch_key] = self._active_load_indices
         except Exception as exc:
             self._fatal_error = exc
             if self._active_load_indices is not None:
