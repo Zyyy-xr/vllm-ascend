@@ -151,12 +151,26 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             missing_keys = worker._pool_keys_missing(new_keys)
             new_keys = [key for key in new_keys if key in missing_keys]
 
+        # Replicated full blocks are saved by exactly one rank per chunk. The
+        # request-scoped partial block is not replicated and needs no lease.
+        lease_key: str | None = None
+        partial_key = request.save_last_block_key
+        full_keys = [key for key in new_keys if key != partial_key]
+        if full_keys:
+            lease_key = worker._make_save_lease_key(full_keys[0], start_block, end_block)
+            if not worker._acquire_save_lease(lease_key, full_keys):
+                # Another rank owns this chunk: never open a put session on its
+                # data keys. The loop below clears the unsaved slots.
+                new_keys = []
+                lease_key = None
+
         started = set(previously_started)
         if new_keys:
             try:
                 results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
             except Exception as exc:
                 logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
+                worker._release_save_lease(lease_key)
                 with worker._put_started_keys_lock:
                     worker._put_started_keys.update(new_keys)
                 worker._queue_layerwise_revoke_keys(new_keys)
@@ -351,10 +365,24 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                             len(new),
                         )
                     new = missing
+                lease_key: str | None = None
+                if new:
+                    # Replicated groups derive identical keys on every DP rank;
+                    # sharded Mamba/align-state groups keep their per-rank save.
+                    replicated = (
+                        group not in worker.sharded_mamba_group_ids
+                        and not worker.group_uses_align_state[group]
+                    )
+                    if replicated:
+                        lease_key = worker._make_save_lease_key(new[0], start, end)
+                        if not worker._acquire_save_lease(lease_key, new):
+                            new = []
+                            lease_key = None
                 if new:
                     try:
                         codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
                     except Exception:
+                        worker._release_save_lease(lease_key)
                         worker._queue_layerwise_revoke_keys(new)
                         raise
                     started_now = {name for name, code in zip(new, codes, strict=True) if code == 0}

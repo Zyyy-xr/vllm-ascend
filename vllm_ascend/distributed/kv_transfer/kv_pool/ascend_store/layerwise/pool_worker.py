@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
@@ -86,6 +87,14 @@ if TYPE_CHECKING:
 
 _LW_DEFER_LAST_SAVE = os.environ.get("VLLM_ASCEND_LW_DEFER_LAST_SAVE", "0") == "1"
 
+# Chunk-level save lease. Block keys carry no DP component, so concurrent DP
+# ranks derive the same key and would otherwise race to open a put session on
+# the same object; a rejected put_start (-705) can leave that object unreadable.
+# Only the rank that wins the lease may touch the chunk's data keys.
+SAVE_LEASE_PREFIX = "__kvpool_save_lease__"
+SAVE_LEASE_SIZE = 1
+SAVE_LEASE_TTL_SEC = 30.0
+
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def __init__(
@@ -98,6 +107,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.external_slot_release_waiter: Callable[[int], None] | None = None
         self._put_started_keys: set[str] = set()
         self._put_started_keys_lock = threading.Lock()
+        # Chunk-level save leases: lease key -> monotonic time this rank first
+        # observed the lease held by another rank. Local-only, used to detect a
+        # stale lease (winner crashed or data was evicted) without reading the
+        # lease object.
+        self._save_lease_first_seen: dict[str, float] = {}
         self._load_session_lock = threading.Lock()
         self._layer_load_aborted = threading.Event()
         self._layerwise_session_tracker = LayerwiseSessionTracker()
@@ -882,6 +896,63 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not callable(exists):
             return keys
         return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
+
+    @staticmethod
+    def _make_save_lease_key(first_key: str, start_block: int, end_block: int) -> str:
+        """Lease identity for one replicated save chunk.
+
+        ``first_key`` is the first full-block pool key of the chunk. Two ranks
+        that compute the same prefix and the same chunk range derive the same
+        lease key; different prefixes or ranges derive different keys.
+        """
+        return f"{SAVE_LEASE_PREFIX}:{first_key}:{start_block}:{end_block}"
+
+    def _acquire_save_lease(self, lease_key: str, data_keys: list[str]) -> bool:
+        """Return True when this rank may open put sessions on ``data_keys``.
+
+        The lease is a tiny committed object. Its content is never read: only
+        the ``batch_put_start`` return code and the data keys' existence matter,
+        so a lease object that a rejected put_start made unreadable still acts
+        as a valid mutex (it keeps returning ``exists == 1``).
+        """
+        if self.dp_size <= 1:
+            return True
+        codes = require_aligned_batch_results(
+            "batch_put_start", [lease_key], self.m_store.batch_put_start([lease_key], [SAVE_LEASE_SIZE])
+        )
+        if codes[0] == 0:
+            committed = require_aligned_batch_results(
+                "batch_commit", [lease_key], self.m_store.batch_commit([lease_key])
+            )
+            if committed[0] != 0:
+                self.m_store.batch_revoke([lease_key])
+                return False
+            self._save_lease_first_seen.pop(lease_key, None)
+            return True
+
+        # -705: another rank holds the lease, or the chunk is already saved.
+        if not self._filter_pool_existing_keys(data_keys):
+            self._save_lease_first_seen.pop(lease_key, None)
+            return False
+
+        now = time.monotonic()
+        first_seen = self._save_lease_first_seen.setdefault(lease_key, now)
+        if now - first_seen >= SAVE_LEASE_TTL_SEC:
+            # Stale lease: the winner crashed or the data was evicted. Release
+            # it so a later step can re-acquire and re-save.
+            self.m_store.batch_revoke([lease_key])
+            self._save_lease_first_seen.pop(lease_key, None)
+        return False
+
+    def _release_save_lease(self, lease_key: str | None) -> None:
+        if not lease_key:
+            return
+        try:
+            self.m_store.batch_revoke([lease_key])
+        except Exception as exc:
+            logger.error("Layerwise save lease revoke failed key=%s error=%s", lease_key, exc)
+        finally:
+            self._save_lease_first_seen.pop(lease_key, None)
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
         results: list[int] = []
