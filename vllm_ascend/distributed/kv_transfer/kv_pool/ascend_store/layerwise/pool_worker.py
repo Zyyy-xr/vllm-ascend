@@ -63,6 +63,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     masked_block_runs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.put_reservation import (
+    PutReservationStore,
+    put_reservation_namespace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     ReqMeta,
@@ -157,6 +161,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
         self._data_plane = make_data_plane(self)
+        self._put_reservations = self._create_put_reservations(vllm_config)
 
     def _compute_use_hybrid(self, vllm_config, kv_cache_groups) -> bool:
         return super()._compute_use_hybrid(vllm_config, kv_cache_groups) or (
@@ -539,6 +544,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise_on_transfer_failure=self.layerwise_offload,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
+                release_put_keys=self._release_layerwise_put_keys if self.use_block_key_layerwise else None,
             )
             self.kv_send_thread.start()
             ready_event_sending.wait()
@@ -565,6 +571,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids=self._invalid_block_ids,
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
+            load_session_lock=self._load_session_lock,
+            lease_renewal_enabled=self.use_block_key_layerwise,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -883,6 +891,59 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return keys
         return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
 
+    def _create_put_reservations(self, vllm_config: VllmConfig) -> PutReservationStore | None:
+        """Open the process-shared PUT reservation table for this instance."""
+        if not self.use_block_key_layerwise:
+            return None
+        namespace = put_reservation_namespace(vllm_config)
+        if namespace is None:
+            return None
+        try:
+            store = PutReservationStore(namespace)
+        except Exception as exc:
+            logger.error("Layerwise PUT reservation init failed; writes stay unprotected: %s", exc)
+            return None
+        dp_size = int(getattr(vllm_config.parallel_config, "data_parallel_size", 1) or 1)
+        logger.info(
+            "Layerwise PUT reservation enabled: dp_size=%d db=%s ttl=%.0fs",
+            dp_size,
+            store.path,
+            store.ttl_s,
+        )
+        return store
+
+    def _reserve_layerwise_put_keys(self, keys: list[str]) -> list[str]:
+        """Claim keys for this rank; return only the keys this rank owns.
+
+        Mooncake keys carry no DP rank, so concurrent DP workers can race
+        between the existence probe and batch_put_session_start.  The
+        reservation table makes the claim atomic across processes; keys owned
+        by another rank are skipped and the request recomputes them.
+        """
+        if not keys:
+            return []
+        store = getattr(self, "_put_reservations", None)
+        if store is None:
+            return keys
+        try:
+            return store.reserve(keys)
+        except Exception as exc:
+            logger.error(
+                "Layerwise PUT reservation failed keys=%d error=%s; proceeding unprotected", len(keys), exc
+            )
+            return keys
+
+    def _release_layerwise_put_keys(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        store = getattr(self, "_put_reservations", None)
+        if store is None:
+            return
+        try:
+            store.release(keys)
+        except Exception as exc:
+            logger.error("Layerwise PUT reservation release failed keys=%d error=%s", len(keys), exc)
+
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
         results: list[int] = []
         for key_batch in self._layerwise_key_batches(keys):
@@ -922,6 +983,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.kv_send_thread.add_revoke_request(keys)
         except Exception as exc:
             logger.error("Failed to queue layerwise revoke keys=%s error=%s", keys, exc)
+            self._release_layerwise_put_keys(keys)
             with self._put_started_keys_lock:
                 self._put_started_keys.difference_update(keys)
 

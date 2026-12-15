@@ -151,17 +151,25 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             missing_keys = worker._pool_keys_missing(new_keys)
             new_keys = [key for key in new_keys if key in missing_keys]
 
+        if new_keys:
+            new_keys = worker._filter_pool_existing_keys(new_keys)
+            new_keys = worker._reserve_layerwise_put_keys(new_keys)
+
         started = set(previously_started)
         if new_keys:
             try:
                 results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
             except Exception as exc:
                 logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
+                worker._release_layerwise_put_keys(new_keys)
                 with worker._put_started_keys_lock:
                     worker._put_started_keys.update(new_keys)
                 worker._queue_layerwise_revoke_keys(new_keys)
             else:
                 newly_started = {key for key, result in zip(new_keys, results, strict=True) if result == 0}
+                rejected = [key for key, result in zip(new_keys, results, strict=True) if result != 0]
+                if rejected:
+                    worker._release_layerwise_put_keys(rejected)
                 with worker._put_started_keys_lock:
                     worker._put_started_keys.update(newly_started)
                 started.update(newly_started)
@@ -352,14 +360,18 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                         )
                     new = missing
                 if new:
+                    new = worker._reserve_layerwise_put_keys(new)
+                if new:
                     try:
                         codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
                     except Exception:
+                        worker._release_layerwise_put_keys(new)
                         worker._queue_layerwise_revoke_keys(new)
                         raise
                     started_now = {name for name, code in zip(new, codes, strict=True) if code == 0}
                     rejected = [name for name, code in zip(new, codes, strict=True) if code != 0]
                     if rejected:
+                        worker._release_layerwise_put_keys(rejected)
                         # Non-zero means the session was never opened, so this rank
                         # owns nothing to revoke — and revoking a key another rank
                         # committed would discard its object. Report instead of

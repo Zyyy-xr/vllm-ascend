@@ -562,6 +562,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         raise_on_transfer_failure: bool = True,
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
+        release_put_keys: Callable[[list[str]], None] | None = None,
     ):
         super().__init__(
             m_store,
@@ -585,6 +586,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         self.raise_on_transfer_failure = raise_on_transfer_failure
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
+        self._release_put_keys = release_put_keys
         self._active_put_keys: set[str] | None = None
         self._group_put_keys: dict[int, set[str] | None] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -619,6 +621,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
     def _remove_started_keys(self, keys: list[str]) -> None:
         with self._put_started_keys_lock:
             self._put_started_keys.difference_update(keys)
+        if self._release_put_keys is not None:
+            self._release_put_keys(keys)
 
     def _revoke_range_keys(self, keys: list[str]) -> None:
         keys = list(dict.fromkeys(keys))
@@ -861,6 +865,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
         load_abort_event: threading.Event | None = None,
+        load_session_lock: threading.Lock | None = None,
+        lease_renewal_enabled: bool = False,
     ):
         super().__init__(
             m_store,
@@ -884,6 +890,16 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
+        self._load_session_lock = load_session_lock or threading.Lock()
+        self._lease_renewal_enabled = lease_renewal_enabled
+        try:
+            self._lease_renew_interval = float(
+                os.environ.get("VLLM_ASCEND_LAYERWISE_LEASE_RENEW_S", "3")
+            )
+        except ValueError:
+            self._lease_renew_interval = 3.0
+        self._lease_renew_deadline = 0.0
+        self._load_diag_budget = 20
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -955,23 +971,36 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if active_keys:
             self._stagger_h2d_submit(layer_id)
             results: list[int] = []
-            for keys, buffers, sizes, offsets in self._range_transfer_batches(
-                active_keys,
-                active_buffers,
-                active_sizes,
-                active_offsets,
-                self.max_transfer_blocks,
-                self.max_transfer_bytes,
-            ):
-                results.extend(
-                    require_aligned_batch_results(
-                        "batch_copy_get",
-                        keys,
-                        self.m_store.batch_copy_get(keys, buffers, sizes, offsets),
+            with self._load_session_lock:
+                if self._load_abort_event.is_set():
+                    return
+                self._renew_layerwise_get_leases(active_keys)
+                for keys, buffers, sizes, offsets in self._range_transfer_batches(
+                    active_keys,
+                    active_buffers,
+                    active_sizes,
+                    active_offsets,
+                    self.max_transfer_blocks,
+                    self.max_transfer_bytes,
+                ):
+                    results.extend(
+                        require_aligned_batch_results(
+                            "batch_copy_get",
+                            keys,
+                            self.m_store.batch_copy_get(keys, buffers, sizes, offsets),
+                        )
                     )
-                )
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
-            failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
+            failed = [
+                (position, index, result)
+                for position, (index, result) in enumerate(zip(active_indices, results, strict=True))
+                if result < 0
+            ]
+            if failed:
+                failed = self._retry_failed_range_loads(
+                    layer_id, active_keys, active_buffers, active_sizes, active_offsets, failed
+                )
+            failed_indices = [index for _, index, _ in failed]
             if failed_indices:
                 self._mark_invalid_range_indices(req_meta, failed_indices)
                 self._active_load_indices.difference_update(failed_indices)
@@ -981,6 +1010,112 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if is_last_chunk:
                     self.set_finished_request(req_id)
             self._active_load_indices = None
+
+    def _renew_layerwise_get_leases(self, keys: list[str], force: bool = False) -> None:
+        """Refresh the backend get-session lease for in-flight keys.
+
+        ``batch_get_session_start`` caches replicas and starts a lease whose
+        TTL is usually much shorter than a layerwise request.  Re-issuing it
+        for an already-open key returns 0 and extends the lease, so long loads
+        do not fail with -707 LEASE_EXPIRED.
+        """
+        if not self._lease_renewal_enabled or not keys:
+            return
+        start = getattr(self.m_store, "batch_get_start", None)
+        if not callable(start):
+            return
+        now = time.monotonic()
+        if not force and now < self._lease_renew_deadline:
+            return
+        self._lease_renew_deadline = now + self._lease_renew_interval
+        try:
+            results = require_aligned_batch_results("batch_get_start", keys, start(keys))
+        except Exception as exc:
+            logger.warning("Layerwise get-session lease renew failed keys=%d error=%s", len(keys), exc)
+            return
+        rejected = [result for result in results if result != 0]
+        if rejected and self._load_diag_budget > 0:
+            self._load_diag_budget -= 1
+            logger.warning(
+                "Layerwise get-session lease renew rejected keys=%d codes=%s",
+                len(rejected),
+                rejected[:4],
+            )
+
+    def _retry_failed_range_loads(
+        self,
+        layer_id: int,
+        keys: list[str],
+        buffers: list[list[int]],
+        sizes: list[list[int]],
+        offsets: list[list[int]],
+        failed: list[tuple[int, int, int]],
+    ) -> list[tuple[int, int, int]]:
+        """Re-read failed range keys for a bounded window.
+
+        The readability probe can report a block while its session lease has
+        just expired; the immediate GET then returns -707.  Renew the lease
+        once and retry briefly instead of poisoning the blocks and failing the
+        worker.  A persistent failure still takes the original fail-stop path.
+        """
+        if not self._lease_renewal_enabled or not failed:
+            return failed
+        try:
+            window_s = float(os.environ.get("VLLM_ASCEND_LOAD_RESERVED_RETRY_S", "3"))
+        except ValueError:
+            window_s = 3.0
+        if window_s <= 0:
+            return failed
+        deadline = time.monotonic() + window_s
+        pending = failed
+        initial_codes = [result for _, _, result in failed]
+        attempts = 0
+        recovered = 0
+        lease_renewed = False
+        while pending and time.monotonic() < deadline:
+            retry = [item for item in pending if sizes[item[0]]]
+            recovered += len(pending) - len(retry)
+            if not retry:
+                pending = []
+                break
+            positions = [position for position, _, _ in retry]
+            retry_keys = [keys[position] for position in positions]
+            with self._load_session_lock:
+                if self._load_abort_event.is_set():
+                    return retry
+                if not lease_renewed and any(result == -707 for _, _, result in retry):
+                    self._renew_layerwise_get_leases(retry_keys, force=True)
+                    lease_renewed = True
+                batch_results = self.m_store.batch_copy_get(
+                    retry_keys,
+                    [buffers[position] for position in positions],
+                    [sizes[position] for position in positions],
+                    [offsets[position] for position in positions],
+                )
+            retry_results = require_aligned_batch_results("batch_copy_get", retry_keys, batch_results)
+            still = [
+                (position, index, result)
+                for (position, index, _), result in zip(retry, retry_results, strict=True)
+                if result < 0
+            ]
+            recovered += len(retry) - len(still)
+            pending = still
+            attempts += 1
+            if pending:
+                time.sleep(0.05)
+        if attempts and self._load_diag_budget > 0:
+            self._load_diag_budget -= 1
+            logger.warning(
+                "Layerwise load retry: layer=%d keys=%d initial_codes=%s attempts=%d "
+                "recovered=%d remaining=%d",
+                layer_id,
+                len(failed),
+                initial_codes[:4],
+                attempts,
+                recovered,
+                len(pending),
+            )
+        return pending
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:

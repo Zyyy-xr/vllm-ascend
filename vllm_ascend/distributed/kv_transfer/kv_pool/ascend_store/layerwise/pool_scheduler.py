@@ -17,6 +17,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cach
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.put_reservation import (
+    PutReservationStore,
+    put_reservation_namespace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
@@ -73,6 +77,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
         self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
+        self._put_reservations = self._create_reservation_probe(vllm_config)
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -81,6 +86,31 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
+
+    def _create_reservation_probe(self, vllm_config: VllmConfig) -> PutReservationStore | None:
+        """Open the shared PUT reservation table for scheduler-side probes."""
+        if not self.use_block_key_layerwise:
+            return None
+        namespace = put_reservation_namespace(vllm_config)
+        if namespace is None:
+            return None
+        try:
+            probe = PutReservationStore(namespace)
+        except Exception as exc:
+            logger.error("Layerwise PUT reservation probe init failed; in-flight keys stay readable: %s", exc)
+            return None
+        logger.info("Layerwise PUT reservation probe enabled: db=%s", probe.path)
+        return probe
+
+    def _reserved_hit_keys(self, keys: list[str]) -> set[str]:
+        store = getattr(self, "_put_reservations", None)
+        if store is None or not keys:
+            return set()
+        try:
+            return store.reserved(keys)
+        except Exception as exc:
+            logger.error("Layerwise PUT reservation probe failed: %s", exc)
+            return set()
 
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
         return store_skip_tokens > 0
@@ -378,6 +408,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             batch_readable = self.store_scheduler.batch_is_readable(batch)
             if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
                 raise RuntimeError("Layerwise readability probe returned invalid results")
+            reserved = self._reserved_hit_keys(batch)
+            if reserved:
+                batch_readable = [
+                    state and key not in reserved
+                    for key, state in zip(batch, batch_readable, strict=True)
+                ]
             readable.extend(batch_readable)
 
         block_hits = []

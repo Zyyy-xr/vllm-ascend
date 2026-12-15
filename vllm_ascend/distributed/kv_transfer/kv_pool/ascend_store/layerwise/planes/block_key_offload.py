@@ -138,6 +138,7 @@ def _open_puts(worker, slots):
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
     missing = worker._filter_pool_existing_keys(list(sizes))
+    missing = worker._reserve_layerwise_put_keys(missing)
     started = set()
     try:
         for batch in worker._layerwise_key_batches(missing):
@@ -149,11 +150,14 @@ def _open_puts(worker, slots):
             with worker._put_started_keys_lock:
                 worker._put_started_keys.update(opened)
             rejected = [key for key, code in zip(batch, codes, strict=True) if code != 0]
+            if rejected:
+                worker._release_layerwise_put_keys(rejected)
             # A competing writer may have committed since the existence probe.
             # An unfinished competing PUT is not a safe offload destination.
             if rejected and worker._filter_pool_existing_keys(rejected):
                 raise RuntimeError("Mooncake offload could not open a required PUT session")
     except Exception:
+        worker._release_layerwise_put_keys(list(missing))
         worker._queue_layerwise_revoke_keys(list(started))
         raise
     for view, key, slot, _ in slots:
