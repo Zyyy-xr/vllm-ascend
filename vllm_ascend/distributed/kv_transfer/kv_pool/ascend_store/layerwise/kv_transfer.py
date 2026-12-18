@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -858,6 +860,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._load_session_lock = load_session_lock or threading.Lock()
+        try:
+            self._lease_renew_interval = float(
+                os.environ.get("VLLM_ASCEND_LAYERWISE_LEASE_RENEW_S", "3")
+            )
+        except ValueError:
+            self._lease_renew_interval = 3.0
+        self._lease_renew_deadline = 0.0
+        self._lease_renew_warned = False
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -901,6 +911,44 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         with self._invalid_block_ids_lock:
             self._invalid_block_ids.update(req_meta.block_ids[index] for index in indices)
 
+    def _renew_layerwise_get_leases(self, keys: list[str], force: bool = False) -> None:
+        """Refresh the Mooncake get-session lease for in-flight keys.
+
+        ``batch_get_session_start`` caches replicas together with a lease
+        whose TTL (``default_kv_lease_ttl``) is much shorter than a
+        layerwise request. Re-issuing it for an already-open key returns 0
+        and extends the lease, so long loads do not fail with -707.
+        """
+        start = getattr(self.m_store, "batch_get_start", None)
+        if not callable(start) or not keys:
+            return
+        now = time.monotonic()
+        if not force and now < self._lease_renew_deadline:
+            return
+        self._lease_renew_deadline = now + self._lease_renew_interval
+        try:
+            results = require_aligned_batch_results(
+                "batch_get_start", keys, start(keys)
+            )
+        except NotImplementedError:
+            return
+        except Exception as exc:
+            if not self._lease_renew_warned:
+                self._lease_renew_warned = True
+                logger.warning(
+                    "Layerwise get-session lease renew failed keys=%d error=%s",
+                    len(keys),
+                    exc,
+                )
+            return
+        rejected = [result for result in results if result != 0]
+        if rejected:
+            logger.warning(
+                "Layerwise get-session lease renew rejected keys=%d codes=%s",
+                len(rejected),
+                rejected[:4],
+            )
+
     def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
         layer_id = req_meta.layer_id
         if self._active_load_indices is None or layer_id == 0:
@@ -936,8 +984,27 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             with self._load_session_lock:
                 if self._load_abort_event.is_set():
                     return
+                self._renew_layerwise_get_leases(active_keys)
                 batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
             results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
+            retry_indices = [index for index, result in enumerate(results) if result == -707]
+            if retry_indices:
+                retry_keys = [active_keys[index] for index in retry_indices]
+                with self._load_session_lock:
+                    if not self._load_abort_event.is_set():
+                        self._renew_layerwise_get_leases(retry_keys, force=True)
+                        retry_results = require_aligned_batch_results(
+                            "batch_copy_get",
+                            retry_keys,
+                            self.m_store.batch_copy_get(
+                                retry_keys,
+                                [buffers[index] for index in retry_indices],
+                                [sizes[index] for index in retry_indices],
+                                [offsets[index] for index in retry_indices],
+                            ),
+                        )
+                        for index, result in zip(retry_indices, retry_results, strict=True):
+                            results[index] = result
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
